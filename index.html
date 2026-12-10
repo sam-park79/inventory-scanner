@@ -745,9 +745,64 @@ function buildNameIndex(){
   }
 }
 
+/* ── [추가 2026-12-10] 지난 데이터 보관 (IndexedDB) ──
+   앱을 열면 폰에 저장해 둔 지난 데이터를 먼저 보여주고(바로 검색 가능), 뒤에서 최신 데이터를 받아 교체 */
+var LOCAL_DB='nebbia-inv',LOCAL_STORE='kv',LOCAL_KEY='load-v1';
+var editReady=false; /* 받아 둔 데이터에 수정 팝업용 원본 값(x)이 들어 있는지 */
+var localMutSeq=0;   /* 앱에서 이동·수정으로 데이터를 직접 고친 횟수 (받는 도중 바뀌면 다시 받기 위함) */
+var dataTime=0;      /* 현재 데이터를 서버에서 받은 시각 */
+var pendingForce=false; /* 뒤에서 갱신하는 도중 새로고침을 누르면 끝난 뒤 이어서 실행 */
+function localDb(){
+  return new Promise(function(resolve,reject){
+    if(!window.indexedDB){reject(new Error('indexedDB 없음'));return}
+    var rq=window.indexedDB.open(LOCAL_DB,1);
+    rq.onupgradeneeded=function(){rq.result.createObjectStore(LOCAL_STORE)};
+    rq.onsuccess=function(){resolve(rq.result)};
+    rq.onerror=function(){reject(rq.error)};
+  });
+}
+function localGet(){
+  return localDb().then(function(db){
+    return new Promise(function(resolve){
+      var rq=db.transaction(LOCAL_STORE,'readonly').objectStore(LOCAL_STORE).get(LOCAL_KEY);
+      rq.onsuccess=function(){resolve(rq.result||null)};
+      rq.onerror=function(){resolve(null)};
+    });
+  }).catch(function(){return null});
+}
+var localSaveTimer=null;
+function saveLocalData(){
+  clearTimeout(localSaveTimer);
+  localSaveTimer=setTimeout(function(){
+    if(!inventory)return;
+    var obj={data:inventory,images:imageMap,edit:editReady,at:dataTime};
+    localDb().then(function(db){db.transaction(LOCAL_STORE,'readwrite').objectStore(LOCAL_STORE).put(obj,LOCAL_KEY)}).catch(function(){});
+  },300);
+}
+function timeLabel(ms){
+  var t=new Date(ms),n=new Date(),hm=t.getHours()+':'+String(t.getMinutes()).replace(/^(\d)$/,'0$1');
+  return t.toDateString()===n.toDateString()?hm:(t.getMonth()+1)+'/'+t.getDate()+' '+hm;
+}
+function applyData(data,images,edit,at){
+  inventory=data;imageMap=images||{};editReady=!!edit;dataTime=at;
+  buildNameIndex();
+}
+/* 초기 화면 → 검색어 안내로 전환 */
+function showReady(){
+  var sp=document.getElementById('loadingSpinner');
+  var ic=document.getElementById('initialIcon');
+  var tt=document.getElementById('initialTitle');
+  var dc=document.getElementById('initialDesc');
+  if(sp)sp.style.display='none';
+  if(ic)ic.style.display='';
+  if(tt)tt.textContent='검색어를 입력하세요';
+  if(dc)dc.innerHTML='품목코드 일부 또는 품목명으로 검색<br>📷 바코드 스캔도 가능합니다';
+}
+
 function loadData(forceRefresh){
-  if(dataLoading)return;dataLoading=true;
-  dataStatusEl.textContent='데이터 로딩 중...';dataStatusEl.className='data-status ld';
+  if(dataLoading){if(forceRefresh)pendingForce=true;return}
+  dataLoading=true;
+  if(!inventory||forceRefresh){dataStatusEl.textContent='데이터 로딩 중...';dataStatusEl.className='data-status ld'}
   if(forceRefresh){
     qEl.value='';statusEl.textContent='';statusEl.innerHTML='';errorEl.style.display='none';
     document.getElementById('selectAllBar').style.display='none';
@@ -757,30 +812,58 @@ function loadData(forceRefresh){
       '<div class="empty-title" id="initialTitle">데이터 로딩 중...</div>'+
       '<div class="empty-desc" id="initialDesc">잠시만 기다려 주세요</div></div>';
   }
+  /* [추가 2026-12-10] 앱을 막 열었을 때: 폰에 저장된 지난 데이터를 먼저 표시 */
+  var pre=Promise.resolve();
+  if(!forceRefresh&&!inventory){
+    pre=localGet().then(function(saved){
+      if(inventory||!saved||!saved.data||!saved.data.length)return; /* 최신 데이터가 먼저 도착했으면 생략 */
+      applyData(saved.data,saved.images,saved.edit,saved.at||0);
+      dataStatusEl.textContent='↻ '+saved.data.length+'건 ('+timeLabel(dataTime)+' 기준) · 갱신 중';
+      dataStatusEl.className='data-status ld';
+      showReady();
+      loadDoneFeedback(); /* 검색 가능해진 시점에 알림 (소리 + 진동) */
+    });
+  }
   var url=API_URL+'?action=load';
   if(forceRefresh)url+='&refresh=1';
-  fetch(url).then(function(r){return r.json()}).then(function(res){
+  var seq=localMutSeq;
+  /* 지난 데이터를 보여주고 있을 때 갱신에 실패하면 지난 데이터로 계속 사용 */
+  var keepOld=function(why){
+    if(inventory&&!forceRefresh){dataStatusEl.textContent='⚠ '+why+' · '+timeLabel(dataTime)+' 데이터 사용 중';dataStatusEl.className='data-status er';return true}
+    return false;
+  };
+  /* 서버 응답 처리는 저장 데이터 표시(pre)가 끝난 뒤에 실행 → 통신이 바로 실패해도 지난 데이터로 이어서 사용 */
+  var onDone=function(res){
     dataLoading=false;
-    if(!res.success){dataStatusEl.textContent='로드 실패: '+res.error;dataStatusEl.className='data-status er';return}
-    inventory=res.data;
-    imageMap=res.images||{}; /* 품목명 → 이미지 파일 ID */
+    if(pendingForce){pendingForce=false;loadData(true);return}
+    if(!res.success){
+      if(!keepOld('갱신 실패')){dataStatusEl.textContent='로드 실패: '+res.error;dataStatusEl.className='data-status er'}
+      console.warn('[LOAD] 실패:',res.error);
+      return;
+    }
+    /* 받는 사이 앱에서 이동·수정을 했다면 이 응답은 그 전 내용일 수 있으므로 버리고 다시 받음 */
+    if(seq!==localMutSeq){loadData();return}
+    var hadData=!!inventory&&!forceRefresh;
+    applyData(res.data,res.images,res.edit,Date.now()); /* images: 품목명 → 이미지 파일 ID */
     if(res.debug&&res.debug.imageError)console.warn('[IMAGE] 이미지 목록 로드 실패:',res.debug.imageError);
-    buildNameIndex();
     if(res.debug)console.log('[DEBUG] 헤더 인덱스:',JSON.stringify(res.debug.idx),'\n헤더 목록:',res.debug.headers);
-    var t=new Date();dataStatusEl.textContent='✓ '+res.count+'건 ('+t.getHours()+':'+String(t.getMinutes()).replace(/^(\d)$/,'0$1')+')';
+    dataStatusEl.textContent='✓ '+res.count+'건 ('+timeLabel(dataTime)+')';
     if(res.timings)console.log('[LOAD TIMING]',JSON.stringify(res.timings));
     dataStatusEl.className='data-status';
-    /* 초기 화면 → 검색어 안내로 전환 */
-    var sp=document.getElementById('loadingSpinner');
-    var ic=document.getElementById('initialIcon');
-    var tt=document.getElementById('initialTitle');
-    var dc=document.getElementById('initialDesc');
-    if(sp)sp.style.display='none';
-    if(ic)ic.style.display='';
-    if(tt)tt.textContent='검색어를 입력하세요';
-    if(dc)dc.innerHTML='품목코드 일부 또는 품목명으로 검색<br>📷 바코드 스캔도 가능합니다';
-    loadDoneFeedback(); /* 로딩 완료 알림 (소리 + 진동) */
-  }).catch(function(){dataLoading=false;dataStatusEl.textContent='서버 연결 실패';dataStatusEl.className='data-status er'});
+    showReady();
+    if(hadData)syncVisible();      /* 이미 화면을 쓰고 있었으면 조용히 교체 (보이는 카드 내용이 달라졌을 때만 다시 그림) */
+    else loadDoneFeedback();       /* 로딩 완료 알림 (소리 + 진동) */
+    saveLocalData();
+  };
+  var onFail=function(){
+    dataLoading=false;
+    if(pendingForce){pendingForce=false;loadData(true);return}
+    if(!keepOld('서버 연결 실패')){dataStatusEl.textContent='서버 연결 실패';dataStatusEl.className='data-status er'}
+  };
+  fetch(url).then(function(r){return r.json()}).then(
+    function(res){return pre.then(function(){onDone(res)})},
+    function(){return pre.then(onFail)}
+  ).catch(function(e){dataLoading=false;console.warn('[LOAD] 처리 오류:',e)});
 }
 loadData();
 
@@ -862,6 +945,43 @@ function openImage(el){
 function closeImage(){
   /* 뒤로가기와 같은 경로로 닫음 (popstate 에서 실제로 숨김) */
   if(historyDepth>0)histBack();else document.getElementById('imgViewer').classList.remove('show');
+}
+
+/* [추가 2026-12-10] 재고 레코드 → 검색 결과 카드용 값 */
+function resultFromRec(rec){
+  var tq=0,lo=[],rl=rec.l||[];
+  for(var j=0;j<rl.length;j++){tq+=rl[j].q;lo.push({name:rl[j].n,qty:rl[j].q})}
+  return {itemCode:rec.c,brand:rec.b||'',itemName:rec.m,itemDesc:rec.d||'',
+    color:rec.r||'',size:rec.s||'',price:rec.v||'',itemLocation:rec.p||'',gender:rec.g||'',locations:lo,totalQty:tq};
+}
+/* 검색 결과를 다시 그리되 상단 문구·스크롤 위치·체크 상태는 유지 */
+function rerenderKeep(){
+  var keepStatus=statusEl.innerHTML,keepTop=resultsEl.scrollTop,checked={},all=document.getElementById('selectAllCb').checked;
+  var cbs=document.querySelectorAll('.card-cb:checked');
+  for(var c=0;c<cbs.length;c++)checked[cbs[c].getAttribute('data-code')]=1;
+  renderResults(lastSearchData,lastSearchData.length);
+  statusEl.innerHTML=keepStatus;resultsEl.scrollTop=keepTop;
+  var ncb=document.querySelectorAll('.card-cb');
+  for(var e=0;e<ncb.length;e++)if(checked[ncb[e].getAttribute('data-code')])ncb[e].checked=true;
+  document.getElementById('selectAllCb').checked=all;
+  if(typeof updateSelCount==='function')updateSelCount();
+}
+/* 최신 데이터가 뒤늦게 도착했을 때: 화면에 떠 있는 카드의 내용이 달라진 경우에만 다시 그림 */
+function syncVisible(){
+  if(!inventory||!lastSearchData||!lastSearchData.length)return;
+  if(!resultsEl.querySelector('.card'))return;
+  var map={},i;
+  for(i=0;i<inventory.length;i++)if(!map[inventory[i].c])map[inventory[i].c]=inventory[i];
+  var changed=false;
+  for(i=0;i<lastSearchData.length;i++){
+    var d=lastSearchData[i],rec=map[d.itemCode];
+    if(!rec)continue;
+    var n=resultFromRec(rec);
+    for(var k in n){
+      if(JSON.stringify(n[k])!==JSON.stringify(d[k])){d[k]=n[k];changed=true}
+    }
+  }
+  if(changed)rerenderKeep();
 }
 
 function renderResults(data,totalMatch){
@@ -3224,6 +3344,7 @@ executeMove=function(){
     if(inventory){
       var mc={};for(var mi=0;mi<items.length;mi++)mc[items[mi].code]=true;
       for(var ri=0;ri<inventory.length;ri++){if(mc[inventory[ri].c])inventory[ri].p=location}
+      localMutSeq++;saveLocalData(); /* [추가 2026-12-10] 폰에 저장된 데이터에도 반영 */
     }
 
     /* 결과 화면 표시 */
@@ -3265,7 +3386,9 @@ executeMove=function(){
 
 /* ══════════════════════════════════════
    상품 정보 수정 (관리자 전용)
-   흐름: [수정] → 관리자 코드 확인(서버에서 비교) → 원본 값 불러오기 → 수정 팝업 → 저장(변경 항목만) → 메일 통지
+   흐름: [수정] → 관리자 코드 확인(서버에서 비교) → 수정 팝업 → 저장(변경 항목만) → 메일 통지
+   [변경 2026-12-10] 수정 팝업은 이미 받아 둔 데이터로 바로 엶 (서버 호출 없음).
+     그 사이 시트가 바뀌었는지는 저장할 때 서버가 확인하고, 바뀌었으면 최신 값을 다시 불러옴
    ══════════════════════════════════════ */
 var ADMIN_KEEP_MIN=10;      /* 코드 확인 후 다시 묻지 않는 시간(분). 0이면 수정할 때마다 입력 */
 var adminCode='',adminAt=0; /* 메모리에만 보관 — 앱을 완전히 닫거나 새로 열면 사라짐 */
@@ -3282,10 +3405,47 @@ function adminValid(){return !!adminCode&&ADMIN_KEEP_MIN>0&&(Date.now()-adminAt)
 function procShow(msg){document.getElementById('procText').textContent=msg;document.getElementById('procOverlay').classList.add('show')}
 function procHide(){document.getElementById('procOverlay').classList.remove('show')}
 
+/* 수정 항목: [키, 표시 이름, 재고 데이터 필드] — 서버 EDIT_CONFIG.FIELDS 와 같은 순서여야 함 */
+var EDIT_FIELDS=[['BRAND','브랜드','b'],['ITEM_NAME','품목명','m'],['ITEM_DESC','품목설명','d'],['ITEM_TYPE','품목종류','t'],
+  ['ITEM_SUBTYPE','품목세분류','u'],['GENDER','성별','g'],['COLOR_CODE','컬러코드'],['COLOR','컬러'],['SIZE','본사이즈'],
+  ['COLLECTION','컬렉션','k'],['MATERIAL','소재'],['PRICE','소비자가','v']];
+function findRec(code){
+  if(inventory)for(var i=0;i<inventory.length;i++){if(inventory[i].c===code)return inventory[i]}
+  return null;
+}
+/* 받아 둔 데이터로 수정 팝업 내용 만들기. 만들 수 없으면 null (→ 서버에서 불러오는 예전 방식 사용)
+   rec.x: 서버가 붙여 준 원본 값 {항목 순번: 값}. null=수식 셀, false=열 없음, 순번이 없으면 재고 데이터 값과 같음 */
+function localEditFields(code){
+  if(!editReady)return null;
+  var rec=findRec(code);
+  if(!rec||rec.nx)return null;
+  var x=rec.x||{},fields=[];
+  for(var i=0;i<EDIT_FIELDS.length;i++){
+    var key=EDIT_FIELDS[i][0],label=EDIT_FIELDS[i][1],rk=EDIT_FIELDS[i][2],f={key:key,label:label,value:'',readonly:false,note:''};
+    if(Object.prototype.hasOwnProperty.call(x,i)){
+      if(x[i]===null){f.readonly=true;f.note='수식 셀'}
+      else if(x[i]===false){f.readonly=true;f.note='열 없음'}
+      else f.value=String(x[i]);
+    }else if(rk){
+      f.value=String(rec[rk]==null?'':rec[rk]);
+      if(key==='PRICE')f.value=f.value.replace(/[^\d.]/g,'');
+    }
+    fields.push(f);
+  }
+  return {itemCode:code,sheet:'',row:'',fields:fields};
+}
+/* 수정 팝업 열기: 받아 둔 데이터로 바로, 안 되면 서버에서 불러오기 */
+function openEditorFor(fromModal){
+  var res=localEditFields(editTarget);
+  if(!res){loadEditor(adminCode,fromModal);return}
+  /* 코드 창에서 넘어온 경우 뒤로가기 기록 1칸을 그대로 이어서 사용 */
+  if(fromModal)document.getElementById('adminModal').classList.remove('show');else histPush();
+  openEditor(res);
+}
 function startEdit(el){
   editTarget=el.getAttribute('data-code')||'';
   if(!editTarget)return;
-  if(adminValid()){loadEditor(adminCode,false);return}
+  if(adminValid()){openEditorFor(false);return}
   openAdminModal('');
 }
 function openAdminModal(msg){
@@ -3306,9 +3466,28 @@ function submitAdmin(){
   if(adminBusy)return;
   var v=document.getElementById('adminPin').value;
   if(!/^\d{4}$/.test(v)){document.getElementById('adminErr').textContent='숫자 4자리를 입력해 주세요.';return}
-  loadEditor(v,true);
+  /* [변경 2026-12-10] 코드만 서버에서 확인하고 팝업은 바로 엶 */
+  adminBusy=true;
+  document.getElementById('adminPin').blur();
+  procShow('관리자 코드 확인 중...');
+  apiPost({action:'adminCheck',admin:v}).then(function(res){
+    adminBusy=false;procHide();
+    if(!res.success){
+      if(/Unknown action/.test(res.error||'')){loadEditor(v,true);return} /* 서버가 예전 버전이면 예전 방식 */
+      alert('오류: '+(res.error||''));return;
+    }
+    if(!res.ok){
+      adminCode='';
+      var p=document.getElementById('adminPin');p.value='';
+      document.getElementById('adminErr').textContent=res.error||'관리자 코드가 일치하지 않습니다.';
+      setTimeout(function(){p.focus()},100);
+      return;
+    }
+    adminCode=v;adminAt=Date.now();
+    openEditorFor(true);
+  }).catch(function(err){adminBusy=false;procHide();alert('서버 연결 실패: '+err.message)});
 }
-/* 코드 확인 + 원본 시트의 현재 값 불러오기 (서버 1회 호출) */
+/* 예비 경로: 코드 확인 + 원본 시트의 현재 값 불러오기 (서버 1회 호출) */
 function loadEditor(pin,fromModal){
   adminBusy=true;
   if(fromModal)document.getElementById('adminPin').blur();
@@ -3348,7 +3527,7 @@ function openEditor(res){
   for(var i=0;i<res.fields.length;i++)byKey[res.fields[i].key]=res.fields[i];
   editCtx={code:res.itemCode,orig:{},opts:{}};
   document.getElementById('editCode').textContent=res.itemCode;
-  document.getElementById('editSrc').textContent=res.sheet+' 시트 · '+res.row+'행';
+  document.getElementById('editSrc').textContent=res.sheet?(res.sheet+' 시트 · '+res.row+'행'):'';
   var h='';
   for(var j=0;j<EDIT_LAYOUT.length;j++){
     var key=EDIT_LAYOUT[j][0],f=byKey[key];
@@ -3445,25 +3624,62 @@ function saveEdit(){
   editBusy=true;procShow('수정 내용 저장 중...');
   apiPost({action:'editSave',admin:adminCode,itemCode:editCtx.code,changes:ch,orig:orig}).then(function(res){
     editBusy=false;procHide();
-    if(!res.success){alert('저장 실패: '+(res.error||''));return}
+    if(!res.success){
+      /* [추가 2026-12-10] 그 사이 시트 값이 바뀐 경우: 최신 값을 다시 불러와 팝업을 새로 채움 */
+      if(res.conflict){alert('저장하지 않았습니다.\n\n'+(res.error||'')+'\n\n최신 값을 다시 불러옵니다.');reloadEditor();return}
+      alert('저장 실패: '+(res.error||''));return;
+    }
     if(!res.ok){adminCode='';alert(res.error||'관리자 코드를 다시 확인해 주세요.');return}
     adminAt=Date.now();
     applyEditLocal(res);
+    /* [추가 2026-12-10] 수정 팝업용 원본 값도 갱신하고 폰에 저장된 데이터에 반영 */
+    var rec=findRec(res.itemCode);
+    if(rec&&(res.changed||[]).length){
+      if(res.x){var hasX=false;for(var xk in res.x){hasX=true;break}
+        if(hasX)rec.x=res.x;else delete rec.x;
+        delete rec.nx;
+      }else rec.nx=1; /* 서버가 원본 값을 못 줬으면 다음 수정은 서버에서 불러오기 */
+      localMutSeq++;saveLocalData();
+    }
     histBack(); /* 수정 팝업 닫기 */
     var n=(res.changed||[]).length;
     if(n)confirmFeedback(); /* 수정 완료 알림: 비프음 + 진동 (스캔 인식과 동일) */
     showToast(n?('수정 완료 ('+n+'건)'):'변경된 내용이 없습니다');
-    /* 메일이 안 나갔으면 사유를 화면에 표시 (시트 수정 자체는 완료된 상태) */
-    if(n&&!res.mailSent)setTimeout(function(){alert('시트 수정은 완료됐지만 알림 메일을 보내지 못했습니다.\n\n사유: '+(res.mailError||'알 수 없음'))},400);
+    /* [변경 2026-12-10] 알림 메일은 저장과 분리: 저장이 끝난 뒤 따로 발송 요청 (기다리지 않음) */
+    if(!n)return;
+    if(res.mailQueued)flushMail();
+    else if(res.mailQueued===false)setTimeout(function(){alert('시트 수정은 완료됐지만 알림 메일을 예약하지 못했습니다.')},400);
+    else if(!res.mailSent)setTimeout(function(){alert('시트 수정은 완료됐지만 알림 메일을 보내지 못했습니다.\n\n사유: '+(res.mailError||'알 수 없음'))},400); /* 서버가 예전 버전일 때 */
   }).catch(function(err){editBusy=false;procHide();alert('서버 연결 실패: '+err.message)});
+}
+/* 대기 중인 알림 메일 발송 요청. 실패 사유가 오면 화면에 표시 (시트 수정 자체는 완료된 상태)
+   keepalive: 요청을 보낸 직후 화면을 나가도 전송이 이어지도록 요청 */
+function flushMail(){
+  fetch(API_URL,{method:'POST',keepalive:true,headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify({action:'flushMail'})})
+    .then(function(r){return r.json()}).then(function(res){
+      if(!res||!res.success||res.mailSent||!(res.pending>0))return;
+      alert('시트 수정은 완료됐지만 알림 메일을 보내지 못했습니다.\n\n사유: '+(res.mailError||'알 수 없음')+'\n\n보내지 못한 알림은 보관되며 잠시 뒤 자동으로 다시 시도합니다.');
+    }).catch(function(){});
+}
+/* 서버에서 최신 원본 값을 받아 수정 팝업을 다시 채움 (저장 때 값 충돌이 났을 때) */
+function reloadEditor(){
+  if(!editCtx)return;
+  var code=editCtx.code;
+  procShow('최신 값 불러오는 중...');
+  apiPost({action:'editLoad',admin:adminCode,itemCode:code}).then(function(res){
+    procHide();
+    if(!res.success){alert('오류: '+(res.error||''));return}
+    if(!res.ok){adminCode='';alert(res.error||'관리자 코드를 다시 확인해 주세요.');return}
+    openEditor(res);
+    loadData(); /* 받아 둔 데이터가 오래된 것이므로 뒤에서 새로 받음 */
+  }).catch(function(err){procHide();alert('서버 연결 실패: '+err.message)});
 }
 /* 저장 결과를 앱 화면에 바로 반영 (다음 새로고침 전까지 임시 표시) */
 function applyEditLocal(res){
   var a=res.after||{};
   if(!res.changed||!res.changed.length||a.ITEM_NAME===undefined)return;
   var join=function(x,y,old){var sep=(old&&String(old).indexOf('\n')>=0)?'\n':' ';return [x,y].filter(function(v){return v}).join(sep)};
-  var rec=null;
-  if(inventory)for(var i=0;i<inventory.length;i++){if(inventory[i].c===res.itemCode){rec=inventory[i];break}}
+  var rec=findRec(res.itemCode);
   var color=join(a.COLOR_CODE,a.COLOR,rec&&rec.r),size=join(a.SIZE,res.sdSize,rec&&rec.s);
   if(rec){
     rec.b=a.BRAND;rec.m=a.ITEM_NAME;rec.d=a.ITEM_DESC;rec.t=a.ITEM_TYPE;rec.u=a.ITEM_SUBTYPE;
@@ -3477,16 +3693,7 @@ function applyEditLocal(res){
     d.brand=a.BRAND;d.itemName=a.ITEM_NAME;d.itemDesc=a.ITEM_DESC;d.gender=a.GENDER;d.color=color;d.size=size;d.price=a.PRICE;hit=true;
   }
   if(!hit)return;
-  /* 검색 결과를 다시 그리되 상단 문구·스크롤 위치·체크 상태는 유지 */
-  var keepStatus=statusEl.innerHTML,keepTop=resultsEl.scrollTop,checked={},all=document.getElementById('selectAllCb').checked;
-  var cbs=document.querySelectorAll('.card-cb:checked');
-  for(var c=0;c<cbs.length;c++)checked[cbs[c].getAttribute('data-code')]=1;
-  renderResults(lastSearchData,lastSearchData.length);
-  statusEl.innerHTML=keepStatus;resultsEl.scrollTop=keepTop;
-  var ncb=document.querySelectorAll('.card-cb');
-  for(var e=0;e<ncb.length;e++)if(checked[ncb[e].getAttribute('data-code')])ncb[e].checked=true;
-  document.getElementById('selectAllCb').checked=all;
-  if(typeof updateSelCount==='function')updateSelCount();
+  rerenderKeep();
 }
 
 function toggleDetail(id){
