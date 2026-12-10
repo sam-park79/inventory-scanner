@@ -3681,20 +3681,34 @@ function applyEditOptimistic(code,vals,orig){
   localMutSeq++;saveLocalData();
   syncVisible();
 }
-/* 저장 뒷정리 요청: 서버가 저장된 행의 표시값을 다시 읽어 주면 화면·폰 저장 데이터를 맞추고, 알림 메일 결과를 확인
-   keepalive: 요청을 보낸 직후 화면을 나가도 전송이 이어지도록 요청. 실패하면 한 번 더 시도 */
+/* 저장 뒷정리: 요청 2개를 동시에 보냄 (둘 다 기다리지 않음. keepalive: 보낸 직후 화면을 나가도 전송이 이어지도록 요청)
+   ① editPeek   — 저장된 행의 표시값만 읽어 옴(가벼움). 응답이 오면 SD사이즈 등 수식 값을 화면에 바로 맞춤
+   ② editFinish — 서버 캐시 고치기 + 수정 팝업용 원본 값 + 알림 메일. 실패하면 한 번 더 시도 */
+function editBgPost(payload){
+  return fetch(API_URL,{method:'POST',keepalive:true,headers:{'Content-Type':'text/plain;charset=utf-8'},body:JSON.stringify(payload)})
+    .then(function(r){return r.json()});
+}
 function finishEdit(saved,tries){
-  fetch(API_URL,{method:'POST',keepalive:true,headers:{'Content-Type':'text/plain;charset=utf-8'},
-    body:JSON.stringify({action:'editFinish',itemCode:saved.itemCode,sheet:saved.sheet,row:saved.row})})
-  .then(function(r){return r.json()}).then(function(res){
-    if(!res||!res.success){console.warn('[EDIT] 뒷정리 실패:',res&&res.error);return}
+  var req={itemCode:saved.itemCode,sheet:saved.sheet,row:saved.row};
+  var show=function(res){
     applyEditLocal({itemCode:res.itemCode,changed:saved.changed,after:res.after,sdSize:res.sdSize});
+    localMutSeq++;saveLocalData();
+  };
+  if(!tries){
+    req.action='editPeek';
+    editBgPost(req).then(function(res){
+      if(res&&res.success)show(res);else console.warn('[EDIT] 표시값 읽기 실패:',res&&res.error);
+    }).catch(function(){});
+  }
+  editBgPost({action:'editFinish',itemCode:saved.itemCode,sheet:saved.sheet,row:saved.row}).then(function(res){
+    if(!res||!res.success){console.warn('[EDIT] 뒷정리 실패:',res&&res.error);return}
+    show(res);
     var rec=findRec(res.itemCode);
     if(rec){
       var hasX=false;for(var xk in (res.x||{})){hasX=true;break}
       if(hasX)rec.x=res.x;else delete rec.x;
       delete rec.nx;
-      localMutSeq++;saveLocalData();
+      saveLocalData();
     }
     var m=res.mail;
     if(m&&!m.mailSent&&m.pending>0)alert('시트 수정은 완료됐지만 알림 메일을 보내지 못했습니다.\n\n사유: '+(m.mailError||'알 수 없음')+'\n\n보내지 못한 알림은 보관되며 잠시 뒤 자동으로 다시 시도합니다.');
